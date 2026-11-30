@@ -668,6 +668,57 @@ fn reservation_target(available: u64, current: u64) -> Option<u64> {
 /// Last local VRAM reservation asked for, in bytes.
 static RESERVED: AtomicU64 = AtomicU64::new(0);
 
+/// What Windows reports for both memory segments, in MiB, and a warning once
+/// the non-local one is in use.
+///
+/// A discrete GPU has one local segment (its VRAM) and one non-local segment
+/// (system memory the driver may use for video memory). When the local one is
+/// full the driver spills into the second without asking, and a read that
+/// would have been 500-900 GB/s becomes 10-30 GB/s over PCIe. Intel's Windows
+/// driver does this sooner than AMD's, and an Arc with 12 GB against a
+/// Series X title's working set will do it on every run that reaches the
+/// world, so it is worth a line at start and a warning the moment it starts.
+/// No behaviour change: this only says what the driver is already doing.
+fn log_segments(adapter: &IDXGIAdapter3, when: &str) {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    };
+    let query = |group| {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: plain query on a live adapter.
+        unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }.ok().map(|()| info)
+    };
+    let (Some(local), Some(shared)) =
+        (query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL), query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL))
+    else {
+        return;
+    };
+    tracing::info!(
+        when,
+        local_budget_mb = local.Budget >> 20,
+        local_used_mb = local.CurrentUsage >> 20,
+        local_reserved_mb = local.CurrentReservation >> 20,
+        shared_budget_mb = shared.Budget >> 20,
+        shared_used_mb = shared.CurrentUsage >> 20,
+        "video memory segments"
+    );
+    // Spilling into system memory: say so once per 256 MiB of growth.
+    const STEP: u64 = 256 << 20;
+    if shared.CurrentUsage >= (64 << 20) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let last = LAST.load(Relaxed);
+        if shared.CurrentUsage > last + STEP {
+            LAST.store(shared.CurrentUsage, Relaxed);
+            tracing::warn!(
+                shared_used_mb = shared.CurrentUsage >> 20,
+                local_used_mb = local.CurrentUsage >> 20,
+                local_budget_mb = local.Budget >> 20,
+                "video memory has spilled into system memory: reads of those pages cross PCIe"
+            );
+        }
+    }
+}
+
 /// Reserves up to `AvailableForReservation` on the local VRAM segment
 /// (`VICTORY_VRAM_RESERVE`, on). Safe to call at startup and on budget changes.
 pub(crate) fn reserve(adapter: &IDXGIAdapter3) -> Option<u64> {
@@ -678,6 +729,7 @@ pub(crate) fn reserve(adapter: &IDXGIAdapter3) -> Option<u64> {
     let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     // SAFETY: plain query on a live adapter.
     unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+    log_segments(adapter, "at reservation");
     let want = match reservation_target(info.AvailableForReservation, info.CurrentReservation) {
         Some(w) => w,
         None => return Some(info.CurrentReservation),
@@ -686,6 +738,7 @@ pub(crate) fn reserve(adapter: &IDXGIAdapter3) -> Option<u64> {
     match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, want) } {
         Ok(()) => {
             let prev = RESERVED.swap(want, Relaxed);
+            log_segments(adapter, "after reservation");
             if prev == 0 || prev.abs_diff(want) >= (256 << 20) {
                 tracing::info!(
                     reserved_mb = want >> 20,
