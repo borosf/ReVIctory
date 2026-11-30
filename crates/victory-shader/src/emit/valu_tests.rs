@@ -245,6 +245,9 @@ fn run_cases_on(
             Ok(p) => p,
             // A 64-lane-only host refuses a pipeline that declares WaveSize(32).
             Err(e) if !host.runs_wave32() => {
+                if super::host::require_gpu() {
+                    panic!("{label}: required capability WaveSize(32) is unavailable ({e})");
+                }
                 eprintln!("{label}: no 32-lane waves, compute_pipeline skipped ({e})");
                 no_wave32 = true;
                 continue;
@@ -277,6 +280,9 @@ fn run_cases_on(
         ran += 1;
     }
     if ran == 0 && no_wave32 {
+        if super::host::require_gpu() {
+            panic!("required capability WaveSize(32) is unavailable");
+        }
         // The pipeline needs 32-lane waves, which this host does not run.
         return;
     }
@@ -2161,6 +2167,9 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
             // WARP does not support fixed WaveSize(32) on SM 6.6, nor does a
             // 64-lane-only host.
             Err(e) if warp || !host.runs_wave32() => {
+                if super::host::require_gpu() {
+                    panic!("{label}: required capability WaveSize(32) is unavailable ({e})");
+                }
                 eprintln!("{label}: compute_pipeline skipped ({e})");
                 continue;
             }
@@ -2212,7 +2221,7 @@ fn rdna_card() -> bool {
         let amd = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002);
+            .is_ok_and(|d| super::host::vendor(&d) == super::host::Vendor::Amd);
         amd && host
             .device
             .CheckFeatureSupport(

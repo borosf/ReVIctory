@@ -62,9 +62,32 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
-fn software(desc: &DXGI_ADAPTER_DESC1) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Vendor {
+    Amd,
+    Intel,
+    Nvidia,
+    Warp,
+    Other,
+}
+
+pub fn vendor(desc: &DXGI_ADAPTER_DESC1) -> Vendor {
+    match (desc.VendorId, desc.DeviceId) {
+        (0x1002, _) => Vendor::Amd,
+        (0x8086, _) => Vendor::Intel,
+        (0x10de, _) => Vendor::Nvidia,
+        (0x1414, 0x8c) => Vendor::Warp,
+        _ => Vendor::Other,
+    }
+}
+
+pub fn software(desc: &DXGI_ADAPTER_DESC1) -> bool {
     desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
-        || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+        || vendor(desc) == Vendor::Warp
+}
+
+pub fn require_gpu() -> bool {
+    std::env::var("VICTORY_REQUIRE_GPU").is_ok_and(|v| v == "1")
 }
 
 fn adapter_matches(requested: &str, index: u32, name: &str) -> bool {
@@ -75,7 +98,7 @@ fn adapter_matches(requested: &str, index: u32, name: &str) -> bool {
     }
 }
 
-fn adapter_desc(device: &ID3D12Device) -> windows::core::Result<DXGI_ADAPTER_DESC1> {
+pub fn adapter_desc(device: &ID3D12Device) -> windows::core::Result<DXGI_ADAPTER_DESC1> {
     // SAFETY: plain adapter queries for a live device.
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -171,6 +194,32 @@ impl Host {
     /// The preferred hardware adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        let required = require_gpu();
+        if warp && required {
+            panic!("VICTORY_REQUIRE_GPU=1 requires a hardware GPU; WARP is a software adapter");
+        }
+        let host = Self::make(warp);
+        if required {
+            let host = host.unwrap_or_else(|e| {
+                panic!("VICTORY_REQUIRE_GPU=1 requires an SM 6.6 hardware GPU: {e}")
+            });
+            let desc = adapter_desc(&host.device).unwrap_or_else(|e| {
+                panic!(
+                    "VICTORY_REQUIRE_GPU=1 requires a queryable hardware GPU adapter: {}",
+                    err(e)
+                )
+            });
+            if software(&desc) {
+                panic!(
+                    "VICTORY_REQUIRE_GPU=1 requires a hardware GPU; the adapter is WARP/software"
+                );
+            }
+            return Ok(host);
+        }
+        host
+    }
+
+    fn make(warp: bool) -> Result<Self, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
@@ -231,7 +280,7 @@ impl Host {
         .ok()?;
         let rdna = waves.WaveLaneCountMin == 32
             && waves.WaveLaneCountMax == 64
-            && adapter_desc(&self.device).is_ok_and(|desc| desc.VendorId == 0x1002);
+            && adapter_desc(&self.device).is_ok_and(|desc| vendor(&desc) == Vendor::Amd);
         Some((waves.WaveLaneCountMax, rdna))
     }
 

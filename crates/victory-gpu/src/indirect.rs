@@ -294,7 +294,9 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .is_ok_and(|d| {
+                victory_shader::emit::host::vendor(&d) == victory_shader::emit::host::Vendor::Amd
+            })
     }
 }
 
@@ -706,6 +708,25 @@ pub(crate) mod tests {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
+
+    #[test]
+    fn vendor_ids_are_classified() {
+        use victory_shader::emit::host::{Vendor, vendor};
+        use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
+
+        let class = |vendor_id, device_id| {
+            vendor(&DXGI_ADAPTER_DESC1 {
+                VendorId: vendor_id,
+                DeviceId: device_id,
+                ..Default::default()
+            })
+        };
+        assert_eq!(class(0x1002, 0), Vendor::Amd);
+        assert_eq!(class(0x8086, 0), Vendor::Intel);
+        assert_eq!(class(0x10de, 0), Vendor::Nvidia);
+        assert_eq!(class(0x1414, 0x8c), Vendor::Warp);
+        assert_eq!(class(0x1414, 0), Vendor::Other);
+    }
 
     const WORKER_CS: &str = r#"
 #define RS "UAV(u0)"

@@ -24,6 +24,11 @@
 mod hooks;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod record;
+/// The performance-counter frequency used by timeline events.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn frequency() -> u64 {
+    record::frequency()
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 mod report;
 

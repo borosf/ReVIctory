@@ -20,7 +20,8 @@ struct Stamps {
     /// Keeps it all.
     _kept: (ID3D12CommandAllocator, ID3D12QueryHeap, ID3D12Resource),
     /// The card's ticks and the PC's counter at one moment.
-    calibrated: (u64, u64),
+    calibrated: Option<(u64, u64)>,
+    frequency: u64,
 }
 
 // SAFETY: free-threaded objects, and a mapping only read.
@@ -66,6 +67,28 @@ pub(crate) fn timeline_stamps() -> Vec<(u64, u64)> {
     times(NEXT.load(Ordering::Relaxed).min(MOST))
 }
 
+/// Whether the card's timestamps can be placed on the PC timeline.
+pub(crate) fn timeline_calibrated() -> bool {
+    STAMPS
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|stamps| stamps.calibrated.is_some())
+}
+
+/// Ticks per second in the clock returned by `timeline_stamps`.
+pub(crate) fn timeline_frequency() -> u64 {
+    STAMPS.get().and_then(Option::as_ref).map_or_else(
+        crate::timeline::frequency,
+        |stamps| {
+            if stamps.calibrated.is_some() {
+                crate::timeline::frequency()
+            } else {
+                stamps.frequency.max(1)
+            }
+        },
+    )
+}
+
 /// The stamps are used from the first again, for the next timeline.
 pub(crate) fn timeline_restart() {
     if let Some(Some(stamps)) = STAMPS.get() {
@@ -81,29 +104,35 @@ fn times(taken: usize) -> Vec<(u64, u64)> {
     let (Some(Some(stamps)), Some(host)) = (STAMPS.get(), host()) else {
         return Vec::new();
     };
-    let (mut card, mut pc) = (0, 0);
     // SAFETY: plain queries; the mapping holds twice `MOST` tick counts.
-    let (frequency, back) = unsafe {
-        if host.queue.GetClockCalibration(&mut card, &mut pc).is_err() {
-            return Vec::new();
-        }
-        let frequency = host.queue.GetTimestampFrequency().unwrap_or(0);
-        (frequency, std::slice::from_raw_parts(stamps.back as *const u64, 2 * MOST))
-    };
+    let back = unsafe { std::slice::from_raw_parts(stamps.back as *const u64, 2 * MOST) };
+    let frequency = stamps.frequency;
     if frequency == 0 {
         return Vec::new();
     }
-    // By the two calibrations, the card's clock as it ran between them.
-    let (card0, pc0) = stamps.calibrated;
-    let rate = match card.saturating_sub(card0) {
-        0 => 1e7 / frequency as f64,
-        passed => pc.saturating_sub(pc0) as f64 / passed as f64,
-    };
-    let place = |ticks: u64| (pc0 as f64 + (ticks as f64 - card0 as f64) * rate) as u64;
+    let calibration = stamps.calibrated.map(|(card0, pc0)| {
+        let (mut card, mut pc) = (0, 0);
+        // Use the initial pair's rate when a fresh pair is unavailable.
+        let rate = if unsafe { host.queue.GetClockCalibration(&mut card, &mut pc) }.is_ok() {
+            match card.saturating_sub(card0) {
+                0 => crate::timeline::frequency() as f64 / frequency as f64,
+                passed => pc.saturating_sub(pc0) as f64 / passed as f64,
+            }
+        } else {
+            crate::timeline::frequency() as f64 / frequency as f64
+        };
+        (card0, pc0, rate)
+    });
     (0..taken)
         .map(|at| match (back[at], back[MOST + at]) {
             (0, _) | (_, 0) => (0, 0),
-            (from, to) => (place(from), place(to)),
+            (from, to) => match calibration {
+                Some((card0, pc0, rate)) => (
+                    (pc0 as f64 + (from as f64 - card0 as f64) * rate) as u64,
+                    (pc0 as f64 + (to as f64 - card0 as f64) * rate) as u64,
+                ),
+                None => (from, to),
+            },
         })
         .collect()
 }
@@ -136,13 +165,19 @@ impl Host {
                 list.Close()?;
                 lists.push(list.cast()?);
             }
+            let frequency = self.queue.GetTimestampFrequency().unwrap_or(0);
             let (mut card, mut pc) = (0, 0);
-            self.queue.GetClockCalibration(&mut card, &mut pc)?;
+            let calibrated = self
+                .queue
+                .GetClockCalibration(&mut card, &mut pc)
+                .ok()
+                .map(|()| (card, pc));
             Ok(Stamps {
                 lists,
                 back: back as usize,
                 _kept: (allocator, heap, buffer),
-                calibrated: (card, pc),
+                calibrated,
+                frequency,
             })
         }
     }

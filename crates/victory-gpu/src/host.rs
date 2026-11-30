@@ -1153,8 +1153,23 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
+        Ok(host) if victory_shader::emit::host::require_gpu() => {
+            let desc = victory_shader::emit::host::adapter_desc(&host.device)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "VICTORY_REQUIRE_GPU=1 requires a queryable hardware GPU adapter: {e}"
+                    )
+                });
+            if victory_shader::emit::host::software(&desc) {
+                panic!("VICTORY_REQUIRE_GPU=1 requires a hardware GPU; the adapter is WARP/software");
+            }
+            Some(host)
+        }
         Ok(host) => Some(host),
         Err(e) => {
+            if victory_shader::emit::host::require_gpu() {
+                panic!("VICTORY_REQUIRE_GPU=1 requires a host D3D12 hardware GPU: {e}");
+            }
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
         }
@@ -4545,7 +4560,9 @@ pub(crate) mod rtstamps;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
-pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
+pub(crate) use stamps::{
+    timeline_calibrated, timeline_frequency, timeline_ready, timeline_restart, timeline_stamps,
+};
 
 #[cfg(test)]
 mod late_tests {

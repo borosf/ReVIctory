@@ -776,6 +776,17 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     let (events, lost) = (data.events.len(), data.lost);
     let trace = Trace::new(data.events, &stamps);
     let mut text = summary(&trace, &mut names, &data.stacks, before, after);
+    let header = if crate::host::timeline_calibrated() {
+        "card times placed on the PC timeline"
+    } else {
+        "card times on the card clock (this driver has no GetClockCalibration)"
+    };
+    let frequency = crate::host::timeline_frequency().max(1) as f64;
+    let _ = writeln!(text, "\n{header}");
+    for (index, (from, to)) in stamps.iter().enumerate() {
+        let duration = to.saturating_sub(*from) as f64 * 1e3 / frequency;
+        let _ = writeln!(text, "  submission {index}: {duration:.3} ms, start {from}");
+    }
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
     }
